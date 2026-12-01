@@ -84,10 +84,20 @@ pub(crate) async fn run(
                 command.json,
                 "Starting app-server daemon with remote control enabled...",
             )?;
-            let daemon = match codex_app_server_daemon::start_with_features(&Default::default())
-                .await
+            let output = match codex_app_server_daemon::ensure_remote_control_ready(
+                /*persist_launch_preference*/ false,
+            )
+            .await
             {
-                Ok(daemon) => daemon,
+                Ok(Some(output)) => output,
+                Ok(None) => {
+                    return run_foreground_remote_control(
+                        command.json,
+                        arg0_paths,
+                        root_config_overrides,
+                    )
+                    .await;
+                }
                 #[cfg(windows)]
                 Err(error) if error.is::<codex_app_server_daemon::DetachedLaunchRestricted>() => {
                     return run_foreground_remote_control(
@@ -98,24 +108,6 @@ pub(crate) async fn run(
                     .await;
                 }
                 Err(error) => return Err(error),
-            };
-            if daemon.backend.is_none() {
-                return run_foreground_remote_control(
-                    command.json,
-                    arg0_paths,
-                    root_config_overrides,
-                )
-                .await;
-            }
-            let remote_control = codex_app_server_daemon::enable_remote_control_on_socket(
-                &daemon.socket_path,
-                FOREGROUND_SOCKET_CONNECT_TIMEOUT,
-                FOREGROUND_SOCKET_CONNECT_RETRY_DELAY,
-            )
-            .await?;
-            let output = AppServerRemoteControlReadyOutput {
-                daemon: AppServerRemoteControlStartOutput::Start(daemon),
-                remote_control,
             };
             print_remote_control_start_output(&output, command.json)?;
         }
@@ -128,7 +120,11 @@ pub(crate) async fn run(
                 command.json,
                 "Starting app-server daemon with remote control enabled...",
             )?;
-            let output = codex_app_server_daemon::ensure_remote_control_ready().await?;
+            let output = codex_app_server_daemon::ensure_remote_control_ready(
+                /*persist_launch_preference*/ true,
+            )
+            .await?
+            .context("app server is running but is not managed by codex app-server daemon")?;
             print_remote_control_start_output(&output, command.json)?;
         }
         Some(RemoteControlSubcommand::Stop) => {

@@ -169,12 +169,9 @@ JSON-RPC initialize handshake on the Unix control socket.
 for future starts. If a managed app-server is already running, they restart it
 so the new setting takes effect immediately.
 
-Top-level `codex remote-control start` enables and persists remote control for
-the managed daemon, overriding a saved disabled value. It starts or bootstraps
-the daemon as needed. Plain `codex remote-control` uses the managed daemon when
-eligible; `codex remote-control --no-daemon` runs a separate foreground server.
-`codex remote-control stop` stops the managed daemon without clearing its saved
-remote-control preference.
+Top-level `codex remote-control start` enables and persists remote control for the managed daemon, overriding a saved disabled value. It launches the invoking CLI executable in place, and scheduled package updates do not replace that running daemon. If a daemon is already running from a different executable path or build, stop it before starting remote control from the new CLI.
+
+Plain `codex remote-control` uses the same executable when launching a managed daemon; `codex remote-control --no-daemon` runs a separate foreground server. `codex remote-control stop` stops the managed daemon without clearing its saved remote-control preference.
 `daemon start` and `daemon restart` use that saved preference. `daemon bootstrap`
 sets it according to `--remote-control` (disabled when omitted).
 

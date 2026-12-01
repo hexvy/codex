@@ -55,6 +55,8 @@ struct PidRecord {
     process_identity: Option<identity::ProcessIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     executable_identity: Option<ExecutableIdentity>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pinned_to_cli: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,6 +93,39 @@ enum PidCommandKind {
 }
 
 impl PidBackend {
+    pub(crate) async fn running_is_pinned_to_cli(&self) -> Result<bool> {
+        match self.read_pid_file_state().await? {
+            PidFileState::Running(record) if record.pinned_to_cli => {
+                self.record_is_active(&record).await
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Adopt an already-running copy of this executable without restarting it.
+    pub(crate) async fn pin_running_to_cli(&self, expected: &ExecutableIdentity) -> Result<()> {
+        let _reservation = self.acquire_reservation_lock().await?;
+        let PidFileState::Running(mut record) = self.read_pid_file_state_with_lock_held().await?
+        else {
+            bail!("the daemon stopped while starting remote control; retry the command");
+        };
+        if !self.record_is_active(&record).await? {
+            bail!("the daemon stopped while starting remote control; retry the command");
+        }
+        if record.executable_identity.as_ref() != Some(expected) {
+            bail!(
+                "a daemon launched from a different Codex executable is already running; run `codex remote-control stop` before retrying with this CLI"
+            );
+        }
+        if !record.pinned_to_cli {
+            record.pinned_to_cli = true;
+            let temporary = self.pid_file.with_extension("pid.tmp");
+            fs::write(&temporary, serde_json::to_vec(&record)?).await?;
+            fs::rename(&temporary, &self.pid_file).await?;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn running_executable_identity(&self) -> Result<Option<ExecutableIdentity>> {
         match self.read_pid_file_state().await? {
             PidFileState::Running(record) if self.record_is_active(&record).await? => {
@@ -157,12 +192,25 @@ impl PidBackend {
 
     #[cfg(any(unix, windows))]
     pub(crate) async fn start(&self) -> Result<Option<u32>> {
-        self.start_inner(/*replacement*/ None).await
+        self.start_inner(/*replacement*/ None, /*caller*/ None)
+            .await
     }
 
     #[cfg(not(any(unix, windows)))]
     pub(crate) async fn start(&self) -> Result<Option<u32>> {
         bail!("pid-managed app-server startup is unsupported on this platform")
+    }
+
+    pub(crate) async fn start_from_cli(&self, caller: &ExecutableIdentity) -> Result<Option<u32>> {
+        #[cfg(any(unix, windows))]
+        {
+            self.start_inner(/*replacement*/ None, Some(caller)).await
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = caller;
+            bail!("pid-managed app-server startup is unsupported on this platform")
+        }
     }
 
     pub(crate) async fn stop(&self) -> Result<()> {

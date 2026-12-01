@@ -260,11 +260,16 @@ pub async fn bootstrap(options: BootstrapOptions) -> Result<BootstrapOutput> {
     Box::pin(Daemon::from_environment()?.bootstrap(options)).await
 }
 
-pub async fn ensure_remote_control_ready() -> Result<RemoteControlReadyOutput> {
+/// Launch the invoking CLI in place, or reuse the daemon if it is already that CLI.
+/// An unmanaged server on the control socket cannot be adopted.
+pub async fn ensure_remote_control_ready(
+    persist_launch_preference: bool,
+) -> Result<Option<RemoteControlReadyOutput>> {
     ensure_supported_platform()?;
     #[cfg(windows)]
     backend::windows::ensure_not_elevated()?;
-    Box::pin(Daemon::from_environment()?.ensure_remote_control_ready()).await
+    Box::pin(Daemon::from_environment()?.ensure_remote_control_ready(persist_launch_preference))
+        .await
 }
 
 pub async fn enable_remote_control_on_socket(
@@ -768,37 +773,91 @@ impl Daemon {
         self.current_installation()?.bootstrap_locked(options).await
     }
 
-    async fn ensure_remote_control_started(&self) -> Result<RemoteControlStartOutput> {
+    async fn ensure_remote_control_started(
+        &self,
+        cli_executable: PathBuf,
+        persist_launch_preference: bool,
+    ) -> Result<Option<RemoteControlStartOutput>> {
+        let caller = managed_install::executable_identity(&cli_executable).await?;
         let _operation_lock = self.acquire_operation_lock().await?;
-        let selected = self.current_installation()?;
-        let settings = selected.load_settings().await?;
-        if selected.is_bootstrapped(&settings).await? {
-            let _ = selected
-                .set_remote_control_locked(RemoteControlMode::Enabled)
-                .await?;
-            let output = selected
-                .start(&BTreeMap::new())
-                .await
-                .map_err(|err| err.error)?;
-            return Ok(RemoteControlStartOutput::Start(output));
+        let mut selected = self.current_installation()?;
+        let mut settings = selected.load_settings().await?;
+        let running = selected.running_backend_instance(&settings).await?;
+        if let Some(backend) = &running {
+            backend.pin_running_to_cli(&caller).await?;
+        } else if client::probe(&selected.socket_path).await.is_ok() {
+            return Ok(None);
+        }
+        selected.managed_codex_bin = cli_executable;
+        if running.is_none() {
+            selected.ensure_managed_codex_bin()?;
+        }
+        // The selected package is still available for explicit daemon lifecycle
+        // commands, but its scheduled updater must not replace an in-place launch.
+        backend::pid_update_loop_backend(selected.backend_paths(&settings))
+            .stop()
+            .await?;
+        if persist_launch_preference && !settings.remote_control_enabled {
+            settings.remote_control_enabled = true;
+            settings.save(&selected.settings_file).await?;
+        }
+        if running.is_some() {
+            let info = selected.wait_until_ready().await?;
+            return Ok(Some(RemoteControlStartOutput::Start(
+                selected
+                    .output(
+                        LifecycleStatus::AlreadyRunning,
+                        Some(BackendKind::Pid),
+                        /*pid*/ None,
+                        Some(info.app_server_version),
+                    )
+                    .await,
+            )));
         }
 
-        let output = selected
-            .bootstrap_locked(BootstrapOptions {
-                remote_control_enabled: true,
-            })
-            .await?;
-        Ok(RemoteControlStartOutput::Bootstrap(output))
+        if let Err(err) = thread_recovery::discard_pending(&selected) {
+            selected.diagnostic(format_args!(
+                "warning: failed to clear stale daemon recovery before start: {err}"
+            ));
+        }
+        settings.remote_control_enabled = true;
+        let backend = backend::pid_backend(selected.backend_paths(&settings));
+        let pid = backend.start_from_cli(&caller).await?;
+        anyhow::ensure!(
+            pid.is_some(),
+            "another daemon started while starting remote control; retry the command"
+        );
+        let info = selected.wait_until_ready().await?;
+        let managed_codex_version = selected.managed_codex_version_best_effort().await;
+        Ok(Some(RemoteControlStartOutput::Bootstrap(BootstrapOutput {
+            status: BootstrapStatus::Bootstrapped,
+            backend: BackendKind::Pid,
+            auto_update_enabled: false,
+            remote_control_enabled: true,
+            managed_codex_path: selected.managed_codex_bin,
+            managed_codex_version,
+            socket_path: selected.socket_path,
+            cli_version: env!("CARGO_PKG_VERSION").to_string(),
+            app_server_version: info.app_server_version,
+        })))
     }
 
-    async fn ensure_remote_control_ready(&self) -> Result<RemoteControlReadyOutput> {
-        let daemon = self.ensure_remote_control_started().await?;
+    async fn ensure_remote_control_ready(
+        &self,
+        persist_launch_preference: bool,
+    ) -> Result<Option<RemoteControlReadyOutput>> {
+        let Some(daemon) = self
+            .ensure_remote_control_started(std::env::current_exe()?, persist_launch_preference)
+            .await?
+        else {
+            return Ok(None);
+        };
         let remote_control =
             remote_control_client::enable_remote_control(&self.socket_path).await?;
-        Ok(RemoteControlReadyOutput {
+        Ok(Some(RemoteControlReadyOutput {
             daemon,
             remote_control,
-        })
+        }))
     }
 
     async fn set_remote_control(&self, mode: RemoteControlMode) -> Result<RemoteControlOutput> {
@@ -1015,8 +1074,13 @@ impl Daemon {
     }
 
     async fn ensure_managed_updater(&self, settings: &DaemonSettings) -> Result<bool> {
-        let updater = backend::pid_update_loop_backend(self.backend_paths(settings));
-        if !settings.auto_update_enabled {
+        let paths = self.backend_paths(settings);
+        let updater = backend::pid_update_loop_backend(paths.clone());
+        if !settings.auto_update_enabled
+            || backend::pid_backend(paths)
+                .running_is_pinned_to_cli()
+                .await?
+        {
             updater.stop().await?;
             return Ok(false);
         }
@@ -1084,17 +1148,6 @@ impl Daemon {
                     .join("auto-update-version")
                     .is_file()
             })
-    }
-
-    async fn is_bootstrapped(&self, settings: &DaemonSettings) -> Result<bool> {
-        if !settings.auto_update_enabled
-            || !self.is_stable_standalone_release()?
-            || !managed_install::supports_daemon_update_loop(&self.managed_codex_bin).await
-        {
-            return Ok(self.running_backend_instance(settings).await?.is_some());
-        }
-        let updater = backend::pid_update_loop_backend(self.backend_paths(settings));
-        updater.is_starting_or_running().await
     }
 
     fn ensure_managed_codex_bin(&self) -> Result<()> {
@@ -1515,7 +1568,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn managed_local_backend_counts_as_bootstrapped_without_updater() {
+    async fn remote_control_does_not_replace_a_daemon_started_from_another_executable() {
         let home = TempDir::new().expect("home");
         let standalone = home.path().join("packages/standalone");
         let local_bin = standalone.join("local-main/bin/codex");
@@ -1539,17 +1592,30 @@ mod tests {
             managed_codex_bin: standalone.join("current/bin/codex"),
         };
         let settings = DaemonSettings::default();
-        assert!(
-            !daemon
-                .is_bootstrapped(&settings)
-                .await
-                .expect("not running")
-        );
         let backend = crate::backend::pid_backend(daemon.backend_paths(&settings));
         backend.start().await.expect("start local backend");
-        let bootstrapped = daemon.is_bootstrapped(&settings).await;
+
+        let other = home.path().join("codex");
+        std::fs::copy(&local_bin, &other).expect("copy the exact binary to another directory");
+        let start = daemon
+            .ensure_remote_control_started(other, /*persist_launch_preference*/ true)
+            .await;
+        let still_running = backend.is_starting_or_running().await;
+        let pinned = backend.running_is_pinned_to_cli().await;
+        let original = super::managed_install::executable_identity(&local_bin)
+            .await
+            .expect("running executable identity");
+        let adopt = backend.pin_running_to_cli(&original).await;
+        let adopted = backend.running_is_pinned_to_cli().await;
         backend.stop().await.expect("stop local backend");
-        assert!(bootstrapped.expect("managed local backend"));
+
+        let error = start.expect_err("a different codex path must be rejected");
+        assert!(error.to_string().contains("different Codex executable"));
+        assert!(still_running.expect("check existing daemon"));
+        assert!(!pinned.expect("read original pin"));
+        adopt.expect("adopt matching daemon");
+        assert!(adopted.expect("read new pin"));
+        assert!(!daemon.settings_file.exists());
     }
 
     #[tokio::test]

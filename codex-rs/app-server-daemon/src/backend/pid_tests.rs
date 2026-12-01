@@ -323,12 +323,14 @@ async fn stale_record_cleanup_preserves_replacement_record() {
         process_start_time: "old".to_string(),
         process_identity: None,
         executable_identity: None,
+        pinned_to_cli: false,
     };
     let replacement = PidRecord {
         pid: 2,
         process_start_time: "new".to_string(),
         process_identity: None,
         executable_identity: None,
+        pinned_to_cli: false,
     };
     tokio::fs::write(
         &pid_file,
@@ -446,6 +448,7 @@ async fn stop_reaps_untracked_app_server_child() {
         process_start_time: read_process_start_time(pid).await.expect("start time"),
         process_identity: None,
         executable_identity: None,
+        pinned_to_cli: false,
     };
     tokio::fs::write(
         &pid_file,
@@ -539,6 +542,7 @@ async fn shutdown_grace_handles_process_exit() {
                 .expect("start time"),
             process_identity: None,
             executable_identity: None,
+            pinned_to_cli: false,
         };
         tokio::fs::write(
             &pid_file,
@@ -621,6 +625,7 @@ async fn stopping_updater_signals_its_installer_process_group() {
             process_start_time: read_process_start_time(pid).await.expect("start time"),
             process_identity: None,
             executable_identity: None,
+            pinned_to_cli: false,
         })
         .expect("serialize pid"),
     )
@@ -668,6 +673,7 @@ async fn exited_unreaped_updater_is_reaped() {
             .expect("start time"),
         process_identity,
         executable_identity: None,
+        pinned_to_cli: false,
     };
     let backend = PidBackend::new_update_loop(
         temp.path().join("codex"),
@@ -815,6 +821,7 @@ async fn stale_creation_time_never_stops_reused_pid() {
             process_start_time: "stale".into(),
             process_identity,
             executable_identity: None,
+            pinned_to_cli: false,
         };
         let contents = serde_json::to_vec(&record).unwrap();
         std::fs::write(&backend.pid_file, &contents).unwrap();
@@ -900,6 +907,7 @@ async fn failed_updater_handoff_preserves_predecessor_record() {
             .unwrap(),
         process_identity: None,
         executable_identity: None,
+        pinned_to_cli: false,
     };
     for record in [
         record.clone(),
@@ -974,6 +982,7 @@ async fn updater_readiness_and_post_publication_failure_preserve_ownership() {
             .expect("creation time"),
         process_identity: None,
         executable_identity: None,
+        pinned_to_cli: false,
     };
     let predecessor = PidRecord {
         pid: std::process::id(),
@@ -982,6 +991,7 @@ async fn updater_readiness_and_post_publication_failure_preserve_ownership() {
             .expect("creation time"),
         process_identity: None,
         executable_identity: None,
+        pinned_to_cli: false,
     };
     tokio::fs::write(&backend.pid_file, serde_json::to_vec(&successor).unwrap())
         .await
@@ -1091,6 +1101,7 @@ fn inaccessible_pid_preserves_identity_check_error() {
             process_start_time: "stale".into(),
             process_identity: None,
             executable_identity: None,
+            pinned_to_cli: false,
         };
         assert!(
             crate::backend::windows::Process::open(record.pid)

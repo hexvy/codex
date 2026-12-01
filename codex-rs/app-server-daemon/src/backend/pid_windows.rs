@@ -51,9 +51,12 @@ impl PidBackend {
             process_start_time: read_process_start_time(std::process::id()).await?,
             process_identity: None,
             executable_identity: None,
+            pinned_to_cli: false,
         };
         *pruning_enabled = false;
-        let result = self.start_inner(Some(record.clone())).await;
+        let result = self
+            .start_inner(Some(record.clone()), /*caller*/ None)
+            .await;
         // Resume only after ownership is restored. Failed cleanup may leave the
         // successor alive, and successful handoff leaves it in charge of retention.
         if result.is_err()

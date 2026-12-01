@@ -2765,6 +2765,7 @@ async fn multi_agent_feature_selects_one_agent_tool_family() {
         "wait_agent",
         "close_agent",
         "interrupt_agent",
+        "compact_agent",
         "send_message",
         "followup_task",
         "assign_task",
@@ -2813,7 +2814,17 @@ async fn multi_agent_feature_selects_one_agent_tool_family() {
         });
     })
     .await;
-    v2.assert_visible_contains(&[MULTI_AGENT_V2_NAMESPACE]);
+    v2.assert_visible_contains(&[MULTI_AGENT_V2_NAMESPACE, "compact_agent"]);
+    assert!(matches!(
+        v2.visible_spec("compact_agent"),
+        ToolSpec::Function(_)
+    ));
+    v2.assert_registered_lacks(&["collaboration.compact_agent"]);
+    assert!(
+        !v2.namespace_function_names(MULTI_AGENT_V2_NAMESPACE)
+            .iter()
+            .any(|name| name == "compact_agent")
+    );
     assert!(v2.can_manage_children);
     v2.assert_visible_lacks(&[
         "spawn_agent",
@@ -2886,11 +2897,15 @@ async fn multi_agent_feature_selects_one_agent_tool_family() {
         });
     })
     .await;
-    direct_model_only.assert_visible_contains(&[MULTI_AGENT_V2_NAMESPACE]);
+    direct_model_only.assert_visible_contains(&[MULTI_AGENT_V2_NAMESPACE, "compact_agent"]);
     direct_model_only.assert_visible_lacks(&["spawn_agent", "send_message", "wait_agent"]);
     assert_eq!(
         direct_model_only
             .exposure(&ToolName::namespaced(MULTI_AGENT_V2_NAMESPACE, "spawn_agent").to_string()),
+        ToolExposure::DirectModelOnly
+    );
+    assert_eq!(
+        direct_model_only.exposure("compact_agent"),
         ToolExposure::DirectModelOnly
     );
 }
@@ -2991,6 +3006,7 @@ async fn v1_multi_agent_tools_defer_when_tool_search_available() {
         "wait_agent",
         "close_agent",
         "interrupt_agent",
+        "compact_agent",
     ]);
     for tool_name in [
         "spawn_agent",
@@ -3029,7 +3045,8 @@ async fn multi_agent_v2_can_use_configured_tool_namespace() {
     })
     .await;
 
-    namespaced.assert_visible_contains(&["agents"]);
+    namespaced.assert_visible_contains(&["agents", "compact_agent"]);
+    namespaced.assert_registered_lacks(&["agents.compact_agent"]);
     namespaced.assert_visible_lacks(&["assign_task"]);
     assert!(
         !namespaced
@@ -3086,7 +3103,7 @@ async fn multi_agent_v2_namespace_is_supported_by_bedrock_provider() {
     })
     .await;
 
-    plan.assert_visible_contains(&["agents"]);
+    plan.assert_visible_contains(&["agents", "compact_agent"]);
     plan.assert_visible_lacks(&["spawn_agent", "send_message", "list_agents"]);
     assert!(
         !plan
@@ -3097,6 +3114,7 @@ async fn multi_agent_v2_namespace_is_supported_by_bedrock_provider() {
         plan.registered_names
             .contains(&ToolName::namespaced("agents", "spawn_agent").to_string())
     );
+    plan.assert_registered_contains(&["compact_agent"]);
 }
 
 #[tokio::test]
@@ -3137,13 +3155,24 @@ async fn multi_agent_v2_bedrock_workers_only_delegate_when_model_supports_v2() {
 
         let spawn_agent_name = ToolName::namespaced("agents", "spawn_agent").to_string();
         let followup_task_name = ToolName::namespaced("agents", "followup_task").to_string();
+        let interrupt_agent_name = ToolName::namespaced("agents", "interrupt_agent").to_string();
         assert_eq!(plan.can_manage_children, supports_delegation);
         if supports_delegation {
             plan.assert_visible_contains(&["agents"]);
-            plan.assert_registered_contains(&[&spawn_agent_name, &followup_task_name]);
+            plan.assert_registered_contains(&[
+                &spawn_agent_name,
+                &followup_task_name,
+                &interrupt_agent_name,
+                "compact_agent",
+            ]);
         } else {
             plan.assert_visible_lacks(&["agents"]);
-            plan.assert_registered_lacks(&[&spawn_agent_name, &followup_task_name]);
+            plan.assert_registered_lacks(&[
+                &spawn_agent_name,
+                &followup_task_name,
+                &interrupt_agent_name,
+                "compact_agent",
+            ]);
         }
     }
 }
@@ -3193,6 +3222,19 @@ async fn multi_agent_catalog_code_mode_follows_tool_mode_and_preserves_runtime_f
                     "{name}: catalog={catalog:?}, non_code_mode_only={non_code_mode_only}, mode={tool_mode:?}",
                 );
             }
+            assert_eq!(
+                (
+                    plan.visible_names
+                        .iter()
+                        .any(|name| name == "compact_agent"),
+                    plan.code_mode_tool_names.contains_key("compact_agent"),
+                ),
+                (
+                    !follows_tool_mode || tool_mode != ToolMode::CodeModeOnly,
+                    follows_tool_mode && tool_mode != ToolMode::Direct,
+                ),
+                "compact_agent: catalog={catalog:?}, non_code_mode_only={non_code_mode_only}, mode={tool_mode:?}",
+            );
         }
     }
 }
@@ -3222,6 +3264,7 @@ async fn code_mode_only_can_expose_namespaced_multi_agent_v2_as_normal_tools() {
             "wait",
             "request_user_input",
             "agents",
+            "compact_agent",
             // Hosted Responses tool.
             "web_search",
         ]

@@ -9,6 +9,7 @@ use super::PidCommandKind;
 use super::PidFileState;
 use super::PidRecord;
 use super::read_process_start_time;
+use crate::managed_install::ExecutableIdentity;
 use crate::managed_install::executable_identity;
 use crate::telemetry::StartFailure;
 use anyhow::Context;
@@ -19,7 +20,11 @@ use tokio::fs;
 use tokio::process::Command;
 
 impl PidBackend {
-    pub(super) async fn start_inner(&self, replacement: Option<PidRecord>) -> Result<Option<u32>> {
+    pub(super) async fn start_inner(
+        &self,
+        replacement: Option<PidRecord>,
+        caller: Option<&ExecutableIdentity>,
+    ) -> Result<Option<u32>> {
         #[cfg(windows)]
         crate::backend::windows::ensure_not_elevated()?;
         if let Some(parent) = self.pid_file.parent() {
@@ -90,12 +95,6 @@ impl PidBackend {
         let codex_bin = fs::canonicalize(&self.codex_bin)
             .await
             .unwrap_or_else(|_| self.codex_bin.clone());
-        let launched_identity =
-            if matches!(self.command_kind, super::PidCommandKind::AppServer { .. }) {
-                executable_identity(&codex_bin).await.ok()
-            } else {
-                None
-            };
         let mut command = Command::from(codex_utils_process::background_command(&codex_bin));
         let stderr_log = match self.open_stderr_log().await {
             Ok(stderr_log) => stderr_log,
@@ -210,6 +209,17 @@ impl PidBackend {
             }
         }
 
+        let launched_identity = if managed_app_server {
+            executable_identity(&codex_bin).await.ok()
+        } else {
+            None
+        };
+        if let Some(caller) = caller
+            && launched_identity.as_ref() != Some(caller)
+        {
+            let _ = fs::remove_file(&self.pid_file).await;
+            bail!("the invoking Codex executable changed before launch; retry the command");
+        }
         let started = std::time::Instant::now();
         #[cfg(windows)]
         let child = super::super::windows::spawn_without_inheriting_stdio(&mut command);
@@ -254,6 +264,7 @@ impl PidBackend {
                 process_start_time,
                 process_identity,
                 executable_identity: launched_identity,
+                pinned_to_cli: caller.is_some(),
             })
         }
         .await;
